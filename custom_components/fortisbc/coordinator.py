@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 
 from fortisbc import FortisbcClient
@@ -33,16 +34,34 @@ class FortisbcCoordinator(DataUpdateCoordinator):
     async def _async_update_data(self) -> dict:
         """Fetch data from FortisBC portal.
 
-        A fresh client is created per fetch so the TLS session is always
-        properly closed, regardless of success or failure.
+        The portal's JSF navigation occasionally lands on an unexpected
+        interstitial page (session/timing flakiness on FortisBC's end, not
+        a credentials or code problem — confirmed by re-running the same
+        flow moments apart with mixed success). A fresh client/session is
+        retried a few times before giving up, since a clean session usually
+        gets through even when the previous attempt didn't.
         """
         def _fetch() -> dict:
-            client = FortisbcClient(self._username, self._password)
-            try:
-                client.login()
-                return client.fetch_all()
-            finally:
-                client.close()
+            last_err: FortisbcError | None = None
+            for attempt in range(3):
+                client = FortisbcClient(self._username, self._password)
+                try:
+                    client.login()
+                    return client.fetch_all()
+                except FortisbcAuthError:
+                    raise
+                except FortisbcError as err:
+                    last_err = err
+                    _LOGGER.warning(
+                        "FortisBC fetch attempt %d/3 failed (%s) — retrying with a fresh session",
+                        attempt + 1,
+                        err,
+                    )
+                    if attempt < 2:
+                        time.sleep(5)
+                finally:
+                    client.close()
+            raise last_err
 
         try:
             return await self.hass.async_add_executor_job(_fetch)
